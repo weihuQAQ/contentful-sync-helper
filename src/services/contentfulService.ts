@@ -5,6 +5,7 @@ export class ContentfulSyncService {
   private sourceClient: any;
   private targetClient: any;
   private processedEntries: Map<string, string> = new Map(); // 源ID -> 目标ID
+  private targetEntriesCache: Map<string, any[]> = new Map(); // contentType -> Entry列表缓存
   private onProgress?: (log: string) => void;
   private uniqueFields = ["url", "slug", "path", "permalink", "uri"]; // 唯一字段列表
   private nameFields = ["name", "title", "label", "displayName", "internalName"]; // 名称字段列表
@@ -48,6 +49,7 @@ export class ContentfulSyncService {
 
     await this.initialize(sourceConfig, targetConfig);
     this.processedEntries.clear();
+    this.targetEntriesCache.clear();
 
     this.log("\n" + "=".repeat(60));
     this.log(`🚀 开始同步 Entry: ${entryId}`);
@@ -71,6 +73,7 @@ export class ContentfulSyncService {
       this.log("\n" + "=".repeat(60));
       this.log("🎉 同步完成！", {
         totalProcessed: this.processedEntries.size,
+        cachedContentTypes: this.targetEntriesCache.size,
         rootEntryId: result.entryId,
         success: result.success,
       });
@@ -359,17 +362,69 @@ export class ContentfulSyncService {
   }
 
   /**
+   * 批量获取目标环境指定类型的所有 Entry（支持分页）
+   */
+  private async fetchAllEntriesByContentType(targetEnv: any, contentType: string): Promise<any[]> {
+    // 检查缓存
+    if (this.targetEntriesCache.has(contentType)) {
+      return this.targetEntriesCache.get(contentType)!;
+    }
+
+    this.log(`📦 预加载 Content Type "${contentType}" 的所有 Entry...`);
+
+    try {
+      const allEntries: any[] = [];
+      let skip = 0;
+      const limit = 1000; // Contentful API 单次请求最大限制
+      let hasMore = true;
+
+      while (hasMore) {
+        const response = await targetEnv.getEntries({
+          content_type: contentType,
+          limit,
+          skip,
+        });
+
+        allEntries.push(...response.items);
+
+        this.log(`   已加载 ${allEntries.length} / ${response.total} 条`, {
+          contentType,
+          currentBatch: response.items.length,
+          total: response.total,
+        });
+
+        // 判断是否还有更多数据
+        if (skip + limit >= response.total) {
+          hasMore = false;
+        } else {
+          skip += limit;
+        }
+      }
+
+      // 缓存结果
+      this.targetEntriesCache.set(contentType, allEntries);
+
+      this.log(`✅ 预加载完成，共 ${allEntries.length} 条 Entry`);
+      return allEntries;
+    } catch (error) {
+      this.log(`⚠️ 预加载 Entry 时出错`, {
+        contentType,
+        error: String(error),
+      });
+      return [];
+    }
+  }
+
+  /**
    * 快速查找已存在的同名 Entry（在处理字段之前调用，用于优化性能）
    * 优先使用唯一字段（URL、slug等）匹配，避免因名称修改导致创建重复Entry
    */
   private async findExistingEntryQuick(targetEnv: any, contentType: string, fields: any): Promise<any | null> {
     try {
-      const entries = await targetEnv.getEntries({
-        content_type: contentType,
-        limit: 100, // 增加限制以提高匹配成功率
-      });
+      // 使用批量预加载的 Entry 列表
+      const entries = await this.fetchAllEntriesByContentType(targetEnv, contentType);
 
-      if (entries.items.length === 0) {
+      if (entries.length === 0) {
         return null;
       }
 
@@ -378,7 +433,7 @@ export class ContentfulSyncService {
         if (fields[fieldName]) {
           const matchValue = this.getFieldValue(fields[fieldName]);
           if (matchValue) {
-            for (const entry of entries.items) {
+            for (const entry of entries) {
               const entryValue = this.getFieldValue(entry.fields[fieldName]);
               if (entryValue && entryValue === matchValue) {
                 this.log(`🔍 通过唯一字段 "${fieldName}" 匹配`, {
@@ -399,7 +454,7 @@ export class ContentfulSyncService {
         if (fields[fieldName]) {
           const matchValue = this.getFieldValue(fields[fieldName]);
           if (matchValue) {
-            for (const entry of entries.items) {
+            for (const entry of entries) {
               const entryValue = this.getFieldValue(entry.fields[fieldName]);
               if (entryValue && entryValue === matchValue) {
                 this.log(`🔍 通过名称字段 "${fieldName}" 匹配`, {
@@ -429,12 +484,10 @@ export class ContentfulSyncService {
    */
   private async findExistingEntry(targetEnv: any, contentType: string, fields: any): Promise<any | null> {
     try {
-      const entries = await targetEnv.getEntries({
-        content_type: contentType,
-        limit: 100, // 增加限制以提高匹配成功率
-      });
+      // 使用批量预加载的 Entry 列表
+      const entries = await this.fetchAllEntriesByContentType(targetEnv, contentType);
 
-      if (entries.items.length === 0) {
+      if (entries.length === 0) {
         return null;
       }
 
@@ -443,7 +496,7 @@ export class ContentfulSyncService {
         if (fields[fieldName]) {
           const matchValue = this.getFieldValue(fields[fieldName]);
           if (matchValue) {
-            for (const entry of entries.items) {
+            for (const entry of entries) {
               const entryValue = this.getFieldValue(entry.fields[fieldName]);
               if (entryValue && entryValue === matchValue) {
                 this.log(`🔍 通过唯一字段 "${fieldName}" 匹配`, {
@@ -464,7 +517,7 @@ export class ContentfulSyncService {
         if (fields[fieldName]) {
           const matchValue = this.getFieldValue(fields[fieldName]);
           if (matchValue) {
-            for (const entry of entries.items) {
+            for (const entry of entries) {
               const entryValue = this.getFieldValue(entry.fields[fieldName]);
               if (entryValue && entryValue === matchValue) {
                 this.log(`🔍 通过名称字段 "${fieldName}" 匹配`, {
